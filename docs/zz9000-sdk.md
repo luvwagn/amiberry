@@ -330,7 +330,7 @@ EOF arrives.
 
 Begin with output format 2 (`ZZ9K_VIDEO_OUTPUT_SHARED_BUFFER`) writes each
 presented picture to memory the guest reads, instead of the overlay, as the
-card does (firmware PR 309; the video service lists 15 opcodes). An output
+card does (firmware PR 309). An output
 format other than 1 or 2 is `BAD_REQUEST`. The session never touches the
 overlay: presentation page 4 reports it as not owned, and PRESENT needs no
 overlay.
@@ -369,6 +369,61 @@ microseconds and, in `value[3]`, the output flags accepted (all but
 error-diffusion dithering). An overlay session reports zeros. Zorro II has no
 video service, so it has no shared-buffer output either.
 
+### Subpicture layer
+
+`SUBPICTURE` (`0x0b0f`) and `REFRESH` (`0x0b10`) follow firmware pull request
+360 (`sdk/docs/zz9k-media-subpicture.md`): DVD subtitles and menu buttons
+drawn by the card over a media session's pictures. The video service lists 17
+opcodes, which is how a client finds them. The card's subpicture engine,
+`sdk_media_subpicture.c`, is built unchanged from `external/zz9000_subpicture`
+(DVD SPU parsing, PTS selection, RLE decoding and both blend kernels), so the
+emulated card draws the same pixels. The card's core-0 layer manager,
+`sdk_media_layer.c`, is ported to C++ in `zz9000_sdk_subpicture.cpp`: the
+same checks, queue (four units and one partial), timelines (one active and
+two pending CLUTs, one active and four pending highlights), reclaim rules and
+counters, with vectors for the card-pool blocks. A unit or held picture over
+16 MiB is refused as `NO_MEMORY` or reported as `NOMEM`, standing in for a
+full card pool.
+
+The payload is exactly 48 bytes: session, command and ten words. CONFIG
+(source `HOST`, `FORCED_ONLY`, `HOLD_LAST`, a raster or 0 for the coded size),
+CLUT (64 bytes in a shared buffer, four-byte aligned), HIGHLIGHT, UNIT
+(`DVD_SPU` or `INDEX8`, in fragments of up to 64 KiB) and CLEAR answer with
+the session's main result; `BUSY` carries `BACKPRESSURE` and changes nothing.
+The `STREAM` source and `FILTER` are `UNSUPPORTED`, as on the card. Every
+command but CONFIG is `BAD_REQUEST` before CONFIG, and CONFIG with source 0
+drops the layer.
+
+The layer is timed against the raw 33-bit PTS of each decoded picture,
+tracked beside the rebased video time as the card does: a picture without a
+PTS gets the previous one plus the previous picture's display duration
+(`repeat_pict` gives FFmpeg pictures their field count). After CONFIG, DECODE
+sets `SUBPICTURE_PTS_JUMP` (bit 18) when a PTS lies more than one picture
+duration from that prediction, never on the first picture. pl_mpeg exposes no
+picture timestamps, so an MPEG-1 session's raw time stays unknown: page 7
+says `PTS_UNKNOWN`, and only items sent with the all-ones "next picture"
+start are shown, as the card does without a clock.
+
+PRESENT blends the layer into the overlay rows after the YUY2 pack, at the
+packed size (half size included), and into the shared-buffer output in YCbCr
+just before the colour conversion. The reply sets `SUBPICTURE_SHOWN`
+(bit 17) when a unit is selected. The emulated overlay is the native plane,
+which can always draw the layer, so `NOT_DRAWN` never appears. With
+`HOLD_LAST`, PRESENT keeps an unblended planar copy of the picture, and
+REFRESH shows that copy again with the layer as it is now: on the overlay, or
+converted into the next shared-buffer slot. REFRESH leaves a decoded picture
+held for its own PRESENT and does not count as a presented or written
+picture. It is `BAD_REQUEST` without `HOLD_LAST` or before a copy exists.
+
+Status page 7 is all zero until CONFIG; then it reports `CONFIGURED`,
+`SHOWING` and `HIGHLIGHT` for what the last picture drew, `HELD_COPY`,
+`NOMEM` and `PTS_UNKNOWN`, units received and shown, the raw start of the unit
+on show, the layer's microseconds with units dropped, and the support mask
+(`HOST`, `DVD_SPU`, `INDEX8`, `FORCED_ONLY`, `HOLD_LAST`). The card's
+core-1 picture snapshot, pinned blocks and recompose on a window move are not
+needed: the emulator draws before PRESENT answers, and its overlay is scaled
+at scan-out.
+
 ### Retired opcodes
 
 `0x0b00` to `0x0b03` were the experimental video-session ops (firmware PR 304).
@@ -392,8 +447,9 @@ unadvertised and return `UNSUPPORTED`.
 ## Tests
 
 `tests/test_zz9000_sdk.sh`, `tests/test_zz9000_sdk_audio.sh`,
-`tests/test_zz9000_sdk_image.sh`, `tests/test_zz9000_sdk_media.sh` and
-`tests/test_zz9000_sdk_console.sh` build the SDK against whichever optional
+`tests/test_zz9000_sdk_image.sh`, `tests/test_zz9000_sdk_media.sh`,
+`tests/test_zz9000_sdk_subpicture.sh` and `tests/test_zz9000_sdk_console.sh`
+build the SDK against whichever optional
 libraries `pkg-config` finds and generate their fixtures with the `ffmpeg`
 command-line tool. `tests/test_zz9000_sdk_media_output.sh` and
 `tests/test_zz9000_sdk_ts.sh` build the shared-buffer converter and the
@@ -412,8 +468,13 @@ Stream (188 and 192-byte packets, a second audio stream, no audio, MPEG-1 and
 MPEG-2) and the front end on synthetic streams (PAT and PMT, damaged and
 missing packets, unbounded PES packets, any input chunking); shared-buffer
 output against the card's converter, every format, both slots, a host palette
-and the whole `OUTPUT_CONFIG` protocol; the retired opcodes; and console tile
-output.
+and the whole `OUTPUT_CONFIG` protocol; the subpicture layer (every command's
+refusals, backpressure, fragments, forced units, menu highlights, INDEX8
+units, timed units and CLUT changes against the stream's PTS, `PTS_JUMP`, a
+looping menu (its unit on every pass, a resent highlight),
+`HOLD_LAST` with REFRESH on the overlay and the shared buffer, and page 7,
+with the drawn pixels compared to a run without the layer); the retired
+opcodes; and console tile output.
 
 ## Guest qualification
 

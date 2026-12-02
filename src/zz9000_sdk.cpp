@@ -12,6 +12,7 @@
 #include "zz9000_sdk_webp.h"
 #include "zz9000_sdk_media_output.h"
 #include "zz9000_sdk_ts.h"
+#include "zz9000_sdk_subpicture.h"
 
 #include <algorithm>
 #include <chrono>
@@ -261,6 +262,17 @@ struct Engine::Media {
 	MediaAvAudio av_audio;
 	size_t av_audio_offset = 0;
 	std::vector<uint8_t> held_yuy2;
+	// Subpicture layer (0x0b0f, 0x0b10). It is timed against the raw 33-bit
+	// PTS of each decoded picture, which the card tracks beside the rebased
+	// video time: a picture without a PTS gets the previous raw PTS plus the
+	// previous picture's display duration, and it stays unknown until a
+	// picture brings one. pl_mpeg exposes no picture timestamps, so an
+	// MPEG-1 session's raw time stays unknown (status page 7 PTS_UNKNOWN).
+	subpicture::Layer layer;
+	uint64_t raw_pts = 0, raw_remainder = 0;
+	bool raw_known = false;
+	uint32_t display_fields = 2; // of the last decoded picture
+	uint64_t refreshed_frames = 0;
 	// Per-stage pipeline timing for status page 5, in ZZ9KMediaProfileStage
 	// order, cumulative for the session (a new Media starts at zero, like
 	// the card's profile reset at session begin). FFmpeg sessions merge the
@@ -1156,33 +1168,16 @@ uint16_t Engine::media_output_config(const uint8_t *request,
 	return ok;
 }
 
-// PRESENT of a shared-buffer session: converts the held picture into the
-// next slot. The card queues the conversion on core 1 and publishes the slot
-// when it is done; here it is done before the reply, so status page 6 never
-// shows it pending.
-uint16_t Engine::media_present_shared(uint8_t *reply, uint16_t *reply_length)
+// The held decoded picture as planar 4:2:0. FFmpeg pictures were packed to
+// YUY2 with each chroma row repeated, so their planes come back from every
+// second row; pl_mpeg pictures are planar already.
+bool Engine::media_planes(subpicture::Planes &out)
 {
-	auto &output = media_->output;
-	if (!output.configured)
-		return bad_request;
-	const uint32_t slot = output.next_slot;
-	uint8_t *dst = buffer_data(output.buffer_handle);
-	if (!dst)
-		return bad_handle;
-	dst += output.buffer_offset + (slot ? output.slot_stride : 0);
-	const uint8_t *palette = nullptr;
-	if (output.palette_handle) {
-		const uint8_t *data = buffer_data(output.palette_handle);
-		if (!data)
-			return bad_handle;
-		palette = data + output.palette_offset;
-	}
-	media_output::Frame frame;
-	frame.width = media_->width;
-	frame.height = media_->height;
+	if (!media_->held)
+		return false;
+	out.width = media_->width;
+	out.height = media_->height;
 	if (media_->av) {
-		// 4:2:0 pictures were packed to YUY2 with each chroma row repeated:
-		// the planes come back from every second row.
 		const uint32_t width = media_->width, height = media_->height;
 		const uint32_t chroma_width = width / 2, chroma_height = (height + 1) / 2;
 		auto &planes = media_->planes;
@@ -1203,25 +1198,259 @@ uint16_t Engine::media_present_shared(uint8_t *reply, uint16_t *reply_length)
 				cr[static_cast<size_t>(y / 2) * chroma_width + x] = row[x * 4 + 3];
 			}
 		}
-		frame.y = luma;
-		frame.cb = cb;
-		frame.cr = cr;
-		frame.y_pitch = width;
-		frame.chroma_pitch = chroma_width;
-	} else {
-		const auto *held = media_->held_frame;
-		frame.y = held->y.data;
-		frame.cb = held->cb.data;
-		frame.cr = held->cr.data;
-		frame.y_pitch = held->y.width;
-		frame.chroma_pitch = held->cb.width;
+		out.y = luma;
+		out.cb = cb;
+		out.cr = cr;
+		out.y_pitch = width;
+		out.chroma_pitch = chroma_width;
+		return true;
+	}
+	const auto *held = media_->held_frame;
+	if (!held)
+		return false;
+	out.y = held->y.data;
+	out.cb = held->cb.data;
+	out.cr = held->cr.data;
+	out.y_pitch = held->y.width;
+	out.chroma_pitch = held->cb.width;
+	return true;
+}
+
+// Blends the picture's unit and highlight into the packed overlay rows, a
+// picture of target_w x target_h YUY2 pixels, and returns the shown flags
+// for what was drawn (overlay_layer_blend in the card's overlay.c).
+uint32_t Engine::media_overlay_layer(const subpicture::Compose &compose,
+                                     uint32_t target_w, uint32_t target_h)
+{
+	SDKSubpicBlend blend;
+	uint32_t first = 0, end = 0;
+	if (!media_->layer.blend_init(compose, blend, target_w, target_h) ||
+	    !sdk_subpic_blend_rows(&blend, &first, &end))
+		return 0;
+	for (uint32_t ty = first; ty < end; ++ty)
+		sdk_subpic_blend_yuy2_row(&blend, ty,
+			memory_at(overlay_.offset + static_cast<size_t>(ty) * overlay_.pitch));
+	return subpicture::shown_unit |
+		(compose.highlight ? subpicture::shown_highlight : 0);
+}
+
+// Follows the raw PTS of each decoded picture (track_raw_pts in the card's
+// sdk_media_session.c). Returns SUBPICTURE_PTS_JUMP when a PTS lies more
+// than one picture duration from the prediction, in a session that sent a
+// subpicture CONFIG.
+uint32_t Engine::media_track_raw_pts(uint64_t pts)
+{
+	auto &m = *media_;
+	constexpr uint64_t mask = SDK_SUBPIC_PTS_MASK;
+	uint64_t predicted = 0, duration = 0, remainder = 0;
+	bool have_prediction = false;
+	uint32_t jump = 0;
+	if (m.raw_known && m.frame_rate_num && m.frame_rate_den) {
+		// fields / 2 frame durations in 90 kHz ticks, carrying the fraction
+		// of a tick in units of 1 / num. Backends without field knowledge
+		// count one plain two-field frame.
+		const uint64_t fields = std::max<uint32_t>(m.display_fields, 2);
+		const uint64_t scaled = UINT64_C(45000) * m.frame_rate_den * fields +
+			m.raw_remainder;
+		remainder = scaled % m.frame_rate_num;
+		duration = scaled / m.frame_rate_num;
+		predicted = (m.raw_pts + duration) & mask;
+		have_prediction = true;
+	}
+	if (pts != UINT64_MAX) {
+		pts &= mask;
+		if (have_prediction && m.layer.configured()) {
+			uint64_t apart = (pts - predicted) & mask;
+			if (apart > mask / 2)
+				apart = mask + 1 - apart;
+			if (apart > duration)
+				jump = subpicture::result_pts_jump;
+		}
+		m.raw_pts = pts;
+		m.raw_remainder = 0;
+		m.raw_known = true;
+	} else if (have_prediction) {
+		m.raw_pts = predicted;
+		m.raw_remainder = remainder;
+	}
+	return jump;
+}
+
+// SUBPICTURE (0x0b0f), as the card's handle_media_session_subpicture(): the
+// session, the command and ten argument words. CLUT and UNIT name bytes in
+// a shared buffer, which must lie inside it. BUSY carries BACKPRESSURE and
+// the session's state; other refusals carry no payload.
+uint16_t Engine::media_subpicture(const uint8_t *request, uint16_t request_length,
+                                  uint8_t *reply, uint16_t *reply_length)
+{
+	if (request_length != 48)
+		return bad_request;
+	const uint32_t command = be32(request + 4);
+	uint32_t arg[10];
+	for (unsigned i = 0; i < 10; ++i)
+		arg[i] = be32(request + 8 + i * 4);
+	auto bytes = [this](uint32_t handle, uint32_t offset, uint32_t length,
+	                    const uint8_t **data) -> uint16_t {
+		const auto *buffer = find_buffer(handle);
+		if (!buffer)
+			return bad_handle;
+		if (offset > buffer->length || length > buffer->length - offset)
+			return bad_request;
+		*data = buffer_data(handle) + offset;
+		return ok;
+	};
+	auto &layer = media_->layer;
+	const uint8_t *data = nullptr;
+	uint16_t status;
+	switch (command) {
+	case subpicture::cmd_config:
+		status = layer.config(arg, media_->width, media_->height);
+		break;
+	case subpicture::cmd_clut:
+		status = bytes(arg[0], arg[1], SDK_SUBPIC_CLUT_BYTES, &data);
+		if (status == ok)
+			status = layer.clut(arg, data);
+		break;
+	case subpicture::cmd_highlight:
+		status = layer.highlight(arg);
+		break;
+	case subpicture::cmd_unit:
+		status = bytes(arg[0], arg[1], arg[2], &data);
+		if (status == ok)
+			status = layer.unit(arg, data);
+		else
+			layer.drop_partial(); // a fragment the card cannot read ends the unit
+		break;
+	case subpicture::cmd_clear:
+		status = layer.clear(arg);
+		break;
+	default:
+		status = bad_request;
+		break;
+	}
+	if (status != ok && status != busy)
+		return status;
+	media_result(reply, reply_length, 0, status == busy ? 1u << 8 : 0);
+	return status;
+}
+
+// REFRESH (0x0b10): presents the held copy of the last presented picture
+// again with the current layer. A decoded frame waiting for its own PRESENT
+// stays held, and REFRESH counts apart from PRESENT.
+uint16_t Engine::media_refresh(uint8_t *reply, uint16_t *reply_length)
+{
+	if (media_->state == 5)
+		return io_error;
+	if (!media_->layer.hold_last() || !media_->layer.refresh_ready())
+		return bad_request;
+	if (media_->shared)
+		return media_present_shared(reply, reply_length, true);
+	if (!overlay_.active)
+		return busy;
+	subpicture::Planes held;
+	if (!media_->layer.held_planes(held))
+		return bad_request;
+	const bool half = overlay_.width < held.width || overlay_.height < held.height;
+	const uint32_t packed_width = half ? (held.width / 2) & ~1u : held.width;
+	const uint32_t packed_height = half ? held.height / 2 : held.height;
+	if (!packed_width || !packed_height || overlay_.width < packed_width ||
+	    overlay_.height < packed_height)
+		return busy;
+	const uint64_t layer_start = monotonic_us();
+	auto compose = media_->layer.resolve_refresh(true);
+	// The held copy has no field flags: it packs as a progressive picture,
+	// at half size by nearest sampling as the FFmpeg half-size pack does.
+	const uint32_t step = half ? 2 : 1;
+	for (uint32_t y = 0; y < packed_height; ++y) {
+		auto *dst = memory_at(overlay_.offset + static_cast<size_t>(y) * overlay_.pitch);
+		const uint32_t sy = y * step;
+		const uint8_t *luma = held.y + static_cast<size_t>(sy) * held.y_pitch;
+		const uint8_t *cb = held.cb + static_cast<size_t>(sy / 2) * held.chroma_pitch;
+		const uint8_t *cr = held.cr + static_cast<size_t>(sy / 2) * held.chroma_pitch;
+		for (uint32_t x = 0; x < packed_width; x += 2) {
+			const uint32_t sx = x * step;
+			dst[0] = luma[sx];
+			dst[1] = cb[sx / 2];
+			dst[2] = luma[std::min(sx + step, held.width - 1)];
+			dst[3] = cr[sx / 2];
+			dst += 4;
+		}
+	}
+	const uint32_t drawn = media_overlay_layer(compose, packed_width, packed_height);
+	media_->layer.commit(compose);
+	media_->layer.shown(compose, drawn, monotonic_us() - layer_start);
+	media_->refreshed_frames++;
+	overlay_.presenting_session = media_->session;
+	media_result(reply, reply_length, 0,
+		(1u << 9) | (compose.shown ? subpicture::result_shown : 0));
+	return ok;
+}
+
+// PRESENT of a shared-buffer session: converts the held picture into the
+// next slot. The card queues the conversion on core 1 and publishes the slot
+// when it is done; here it is done before the reply, so status page 6 never
+// shows it pending. REFRESH converts the layer's held copy instead and
+// leaves the held decoder frame and the PRESENT counters alone.
+uint16_t Engine::media_present_shared(uint8_t *reply, uint16_t *reply_length,
+                                      bool refresh)
+{
+	auto &output = media_->output;
+	if (!output.configured)
+		return bad_request;
+	const uint32_t slot = output.next_slot;
+	uint8_t *dst = buffer_data(output.buffer_handle);
+	if (!dst)
+		return bad_handle;
+	dst += output.buffer_offset + (slot ? output.slot_stride : 0);
+	const uint8_t *palette = nullptr;
+	if (output.palette_handle) {
+		const uint8_t *data = buffer_data(output.palette_handle);
+		if (!data)
+			return bad_handle;
+		palette = data + output.palette_offset;
+	}
+	subpicture::Planes planes;
+	if (refresh ? !media_->layer.held_planes(planes) : !media_planes(planes))
+		return bad_request;
+	media_output::Frame frame;
+	frame.width = planes.width;
+	frame.height = planes.height;
+	frame.y = planes.y;
+	frame.cb = planes.cb;
+	frame.cr = planes.cr;
+	frame.y_pitch = planes.y_pitch;
+	frame.chroma_pitch = planes.chroma_pitch;
+	const bool has_layer = media_->layer.configured();
+	subpicture::Compose compose;
+	uint64_t layer_us = 0;
+	media_output::Layer out_layer;
+	SDKSubpicBlend blend;
+	if (has_layer) {
+		const uint64_t layer_start = monotonic_us();
+		compose = refresh ? media_->layer.resolve_refresh(true) :
+			media_->layer.resolve_present(media_->raw_known, media_->raw_pts,
+				media_->width, media_->height, true);
+		if (compose.capture && !media_->layer.capture(compose, planes))
+			compose.capture = false;
+		if (media_->layer.blend_init(compose, blend, output.job.width, output.job.height))
+			out_layer.blend = &blend;
+		layer_us = monotonic_us() - layer_start;
 	}
 	const uint64_t start = monotonic_us();
-	const uint16_t status = media_->converter->convert(output.job, frame, dst, palette);
+	const uint16_t status = media_->converter->convert(output.job, frame, dst, palette,
+		has_layer ? &out_layer : nullptr);
 	const uint64_t elapsed = monotonic_us() - start;
 	if (status != ok) {
 		media_->state = 5;
 		return io_error;
+	}
+	uint32_t layer_flag = 0;
+	if (has_layer) {
+		media_->layer.commit(compose);
+		media_->layer.shown(compose, out_layer.drawn ? subpicture::shown_unit |
+			(compose.highlight ? subpicture::shown_highlight : 0) : 0,
+			layer_us + out_layer.blend_us);
+		layer_flag = compose.shown ? subpicture::result_shown : 0;
 	}
 	// The conversion is the work the card times as its pack stage.
 	media_->profile_us[1] += elapsed;
@@ -1230,16 +1459,21 @@ uint16_t Engine::media_present_shared(uint8_t *reply, uint16_t *reply_length)
 	output.complete = true;
 	output.newest_slot = slot;
 	output.next_slot = output.slots == 2 ? slot ^ 1u : 0;
-	output.written++;
-	output.presented++;
-	media_->held = false;
-	media_->held_interlaced = false;
-	media_->held_frame = nullptr;
-	media_->state = 2;
-	media_->presented_frames++;
+	if (refresh) {
+		// A REFRESH redraws a picture already counted.
+		media_->refreshed_frames++;
+	} else {
+		output.written++;
+		output.presented++;
+		media_->held = false;
+		media_->held_interlaced = false;
+		media_->held_frame = nullptr;
+		media_->state = 2;
+		media_->presented_frames++;
+	}
 	// PRESENTED, OUTPUT_PENDING and, for the second slot, OUTPUT_SLOT1.
 	media_result(reply, reply_length, output.picture_bytes,
-		(1u << 9) | (1u << 16) | (slot ? 1u << 15 : 0));
+		(1u << 9) | (1u << 16) | (slot ? 1u << 15 : 0) | layer_flag);
 	return ok;
 }
 
@@ -1345,6 +1579,13 @@ uint16_t Engine::dispatch_media(uint16_t opcode, const uint8_t *request,
 		return media_output_config(request, request_length, reply, reply_length);
 	if (request_length < 16 || !media_ || be32(request) != media_->session)
 		return request_length < 16 ? bad_request : bad_handle;
+	if (opcode == subpicture::op_subpicture)
+		return media_subpicture(request, request_length, reply, reply_length);
+	if (opcode == subpicture::op_refresh) {
+		if (be32(request + 4) || be32(request + 8) || be32(request + 12))
+			return bad_request;
+		return media_refresh(reply, reply_length);
+	}
 	if (opcode == 0x0b05) {
 		const uint32_t handle = be32(request + 4);
 		const uint32_t offset = be32(request + 8);
@@ -1453,6 +1694,7 @@ uint16_t Engine::dispatch_media(uint16_t opcode, const uint8_t *request,
 			return busy;
 		if (media_->av) {
 			MediaAvFrame frame;
+			uint32_t jump = 0;
 			const int result = media_->av_decoder->decode(frame, flags);
 			if (result < 0) {
 				media_->state = 5;
@@ -1472,6 +1714,10 @@ uint16_t Engine::dispatch_media(uint16_t opcode, const uint8_t *request,
 				media_->frame_rate_num = frame.frame_rate_num;
 				media_->frame_rate_den = frame.frame_rate_den;
 				media_->video_pts = frame.pts;
+				// The duration that predicts this picture's raw PTS is the
+				// previous picture's, so the fields update afterwards.
+				jump = media_track_raw_pts(frame.pts);
+				media_->display_fields = frame.display_fields;
 				// The WebM backend's raw PTS tracks every accepted
 				// frame, video included (sdk_video_webm.c:763).
 				if (media_->video_codec == 3 || media_->video_codec == 4)
@@ -1499,7 +1745,7 @@ uint16_t Engine::dispatch_media(uint16_t opcode, const uint8_t *request,
 				media_result(reply, reply_length, 0, 1u << 8);
 				return busy;
 			}
-			media_result(reply, reply_length);
+			media_result(reply, reply_length, 0, jump);
 			return ok;
 		}
 		HostNearestRounding host_rounding;
@@ -1583,6 +1829,7 @@ uint16_t Engine::dispatch_media(uint16_t opcode, const uint8_t *request,
 			return bad_request;
 		if (opcode == 0x0b08 && media_->shared)
 			return media_present_shared(reply, reply_length);
+		uint32_t layer_flag = 0;
 		if (opcode == 0x0b08) {
 			if (!overlay_.active)
 				return busy;
@@ -1644,6 +1891,24 @@ uint16_t Engine::dispatch_media(uint16_t opcode, const uint8_t *request,
 				media_->profile_us[1] += monotonic_us() - pack_start;
 				media_->profile_calls[1]++;
 			}
+			// The layer goes onto the packed rows, at the packed size, as the
+			// card's compose does after its pack. The capture for REFRESH is
+			// the unblended decoder picture.
+			if (media_->layer.configured()) {
+				const uint64_t layer_start = monotonic_us();
+				auto compose = media_->layer.resolve_present(media_->raw_known,
+					media_->raw_pts, media_->width, media_->height, true);
+				if (compose.capture) {
+					subpicture::Planes planes;
+					if (!media_planes(planes) || !media_->layer.capture(compose, planes))
+						compose.capture = false;
+				}
+				const uint32_t drawn = media_overlay_layer(compose, packed_width,
+					packed_height);
+				media_->layer.commit(compose);
+				media_->layer.shown(compose, drawn, monotonic_us() - layer_start);
+				layer_flag = compose.shown ? subpicture::result_shown : 0;
+			}
 		}
 		// The card's PRESENT stage excludes the compose; for a pl_mpeg frame
 		// the hand-off that remains is the state flip below, timed here so
@@ -1660,7 +1925,7 @@ uint16_t Engine::dispatch_media(uint16_t opcode, const uint8_t *request,
 			overlay_.presenting_session = media_->session;
 			media_->profile_us[2] += monotonic_us() - present_start;
 			media_->profile_calls[2]++;
-			media_result(reply, reply_length, 0, 1u << 9);
+			media_result(reply, reply_length, 0, (1u << 9) | layer_flag);
 			return ok;
 		}
 		media_->held = false;
@@ -1674,14 +1939,14 @@ uint16_t Engine::dispatch_media(uint16_t opcode, const uint8_t *request,
 			media_->discarded_frames++;
 		}
 		media_result(reply, reply_length, 0,
-			opcode == 0x0b08 ? 1u << 9 : 1u << 10);
+			opcode == 0x0b08 ? (1u << 9) | layer_flag : 1u << 10);
 		return ok;
 	}
 	if (opcode == 0x0b0a) {
 		if (request_length < 12 || be32(request + 8))
 			return bad_request;
 		const uint32_t page = be32(request + 4);
-		if (page > 6)
+		if (page > subpicture::status_page)
 			return bad_request;
 		put32(reply, media_->session);
 		put32(reply + 4, media_->state);
@@ -1766,6 +2031,20 @@ uint16_t Engine::dispatch_media(uint16_t opcode, const uint8_t *request,
 						media_->profile_us[stage] + av_us[stage])) << 32) |
 					static_cast<uint32_t>(media_->profile_calls[stage] +
 						av_calls[stage]));
+		} else if (page == subpicture::status_page) {
+			// Page 7, the subpicture layer: all zero until CONFIG. value[0]
+			// is units received << 32 | units shown, value[1] the raw start
+			// of the unit on the last drawn picture (all ones when unknown or
+			// none), value[2] the layer's microseconds << 32 | units dropped,
+			// value[3] the support mask. SHOWING and HIGHLIGHT report what
+			// the last picture drew; NOT_DRAWN never shows here, because the
+			// emulated overlay is the native plane that can draw the layer.
+			uint32_t flags;
+			uint64_t value[4];
+			media_->layer.status(media_->raw_known, flags, value);
+			put32(reply + 12, flags);
+			for (unsigned i = 0; i < 4; ++i)
+				put64(reply + 16 + i * 8, value[i]);
 		} else {
 			// Page 6, the shared-buffer output: configured, complete (a
 			// picture of the current layout is written), in slot 1, and
@@ -1834,7 +2113,7 @@ uint16_t Engine::dispatch(uint16_t opcode, const uint8_t *request,
 		return bad_request;
 	if (opcode == 0x8200)
 		return dispatch_console(request, request_length, reply, reply_length);
-	if (opcode >= 0x0b04 && opcode <= 0x0b0e)
+	if (opcode >= 0x0b04 && opcode <= subpicture::op_refresh)
 		return dispatch_media(opcode, request, request_length, reply, reply_length);
 	if (opcode == 0x0000)
 		return ok;
@@ -1927,7 +2206,8 @@ uint16_t Engine::dispatch(uint16_t opcode, const uint8_t *request,
 #else
 			8 :
 #endif
-			service == 0x0b00 ? 15 : service == 0x8200 ? 1 : 23);
+			service == 0x0b00 ? subpicture::video_opcode_count :
+			service == 0x8200 ? 1 : 23);
 		put32(reply + 24, 48);
 		const char *name = service == 0 ? "core" : service == 0x100 ?
 			"memory" : service == 0x200 ? "surface" : service == 0x400 ? "image" :

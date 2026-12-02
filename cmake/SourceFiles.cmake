@@ -64,6 +64,8 @@ set(SOURCE_FILES
         src/zz9000_sdk_console.cpp
         src/zz9000_sdk_media_output.cpp
         src/zz9000_sdk_ts.cpp
+        src/zz9000_sdk_subpicture.cpp
+        src/zz9000_sdk_subpicture_engine.cpp
         src/fsdb.cpp
         src/fsusage.cpp
         src/gayle.cpp

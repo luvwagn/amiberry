@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <memory>
 
+struct SDKSubpicBlend;
+
 namespace zz9000_sdk {
 namespace media_output {
 
@@ -93,6 +95,15 @@ uint32_t job_bytes(const Job &job);
 // tables and the nearest-colour table of a host palette between pictures,
 // keyed by geometry and format, so a picture costs the per-pixel work only.
 // About 110 KB: hold it by pointer.
+// The subpicture layer for one conversion, as the card's
+// SDKMediaOutputLayer: a blend prepared (sdk_subpic_blend_init) for the
+// job's width and height. `drawn` and `blend_us` are outputs.
+struct Layer {
+	const SDKSubpicBlend *blend = nullptr;
+	bool drawn = false;
+	uint64_t blend_us = 0;
+};
+
 class Converter {
 public:
 	Converter();
@@ -102,9 +113,12 @@ public:
 	// Scales `frame` to the job's size and converts it into `dst`.
 	// `palette` is the host palette (palette_bytes big-endian bytes) when
 	// the job has flag_palette_host, else null. ok, or bad_request for a
-	// frame or job it cannot convert.
+	// frame or job it cannot convert. With a `layer`, every row the blend
+	// covers is blended in YCbCr on the scaled row just before the colour
+	// conversion; the frame's planes are never written. A layer prepared
+	// for another output size is a bad_request.
 	uint16_t convert(const Job &job, const Frame &frame, uint8_t *dst,
-	                 const uint8_t *palette);
+	                 const uint8_t *palette, Layer *layer = nullptr);
 
 private:
 	struct State;
