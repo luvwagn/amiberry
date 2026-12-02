@@ -12,6 +12,7 @@
 
 #include "zz9000_sdk_media_output.h"
 #include "zz9000_sdk_internal.h"
+#include "../external/zz9000_subpicture/sdk_media_subpicture.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -581,7 +582,7 @@ Converter::Converter() : state_(new State) {}
 Converter::~Converter() = default;
 
 uint16_t Converter::convert(const Job &job, const Frame &frame, uint8_t *dst,
-                            const uint8_t *palette)
+                            const uint8_t *palette, Layer *layer)
 {
 	if (!dst)
 		return bad_request;
@@ -613,6 +614,20 @@ uint16_t Converter::convert(const Job &job, const Frame &frame, uint8_t *dst,
 		return bad_request;
 	}
 
+	uint32_t blend_first = 0, blend_end = 0;
+	if (layer) {
+		layer->drawn = false;
+		layer->blend_us = 0;
+		if (layer->blend) {
+			if (layer->blend->target_w != dw || layer->blend->target_h != dh)
+				return bad_request;
+			layer->drawn = sdk_subpic_blend_rows(layer->blend, &blend_first,
+				&blend_end) != 0;
+			if (!layer->drawn)
+				blend_first = blend_end = 0;
+		}
+	}
+
 	State &s = *state_;
 	s.ensure_plan(sw, sh, dw, dh, nearest);
 	s.build_quant(job.format, depth, dither, host);
@@ -634,6 +649,18 @@ uint16_t Converter::convert(const Job &job, const Frame &frame, uint8_t *dst,
 		}
 		horizontal_row(s.plan.chroma, vcb, s.row.hcb, dw);
 		horizontal_row(s.plan.chroma, vcr, s.row.hcr, dw);
+		if (y >= blend_first && y < blend_end) {
+			const uint64_t start = monotonic_us();
+			// An identity luma plan hands back the decoder's own row (or the
+			// vertical pass scratch); the blend writes a copy.
+			if (yl != s.row.hy) {
+				std::memcpy(s.row.hy, yl, dw);
+				yl = s.row.hy;
+			}
+			sdk_subpic_blend_ycc_row(layer->blend, y, s.row.hy, s.row.hcb,
+				s.row.hcr);
+			layer->blend_us += monotonic_us() - start;
+		}
 		if (planar) {
 			uint8_t *plane[8];
 			s.convert_row(kind, dither, y, dw, yl, s.row.hcb, s.row.hcr,

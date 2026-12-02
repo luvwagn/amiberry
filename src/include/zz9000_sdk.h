@@ -12,6 +12,11 @@
 
 namespace zz9000_sdk {
 
+namespace subpicture {
+struct Planes;
+struct Compose;
+}
+
 class ConsoleEncoder;
 
 class Engine {
@@ -156,7 +161,15 @@ private:
 	void pump_media_ts();
 	uint16_t media_output_config(const uint8_t *request, uint16_t request_length,
 	                             uint8_t *reply, uint16_t *reply_length);
-	uint16_t media_present_shared(uint8_t *reply, uint16_t *reply_length);
+	uint16_t media_present_shared(uint8_t *reply, uint16_t *reply_length,
+	                              bool refresh = false);
+	uint16_t media_subpicture(const uint8_t *request, uint16_t request_length,
+	                          uint8_t *reply, uint16_t *reply_length);
+	uint16_t media_refresh(uint8_t *reply, uint16_t *reply_length);
+	uint32_t media_track_raw_pts(uint64_t pts);
+	bool media_planes(subpicture::Planes &planes);
+	uint32_t media_overlay_layer(const subpicture::Compose &compose,
+	                             uint32_t target_w, uint32_t target_h);
 	uint16_t dispatch_media(uint16_t opcode, const uint8_t *request,
 	                        uint16_t request_length, uint8_t *reply,
 	                        uint16_t *reply_length);
