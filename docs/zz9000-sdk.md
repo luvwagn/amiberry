@@ -470,7 +470,8 @@ missing packets, unbounded PES packets, any input chunking); shared-buffer
 output against the card's converter, every format, both slots, a host palette
 and the whole `OUTPUT_CONFIG` protocol; the subpicture layer (every command's
 refusals, backpressure, fragments, forced units, menu highlights, INDEX8
-units, timed units and CLUT changes against the stream's PTS, `PTS_JUMP`,
+units, timed units and CLUT changes against the stream's PTS, `PTS_JUMP`, a
+looping menu (its unit on every pass, a resent highlight),
 `HOLD_LAST` with REFRESH on the overlay and the shared buffer, and page 7,
 with the drawn pixels compared to a run without the layer); the retired
 opcodes; and console tile output.

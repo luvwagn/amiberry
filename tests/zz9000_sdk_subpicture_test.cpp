@@ -3,7 +3,7 @@
 // the firmware's pull request #360 specifies them
 // (sdk/docs/zz9k-media-subpicture.md).
 //
-// Usage: zz9000_sdk_subpicture_test MPEG1_PS MPEG2_PS MPEG2_PS_WITH_JUMP
+// Usage: zz9000_sdk_subpicture_test MPEG1_PS MPEG2_PS MPEG2_PS_WITH_JUMP MPEG2_PS_LOOPED
 #include "zz9000_sdk.h"
 #include "zz9000_sdk_test_mailbox.h"
 #include "zz9000_sdk_media_output.h"
@@ -843,11 +843,50 @@ void check_shared(const std::vector<uint8_t> &mpeg2)
 	s.present();
 	assert(s.slot(0) == expected(reference[1], true));
 }
+
+// A motion menu looping back (the firmware guide's "Looping menus"): the
+// jump needs no CLEAR. A unit sent before the first picture shows on every
+// pass; a highlight that started partway through a pass (a button move) is
+// not on the earlier pictures of the next pass unless it is sent again
+// with an all-ones start on the jump, before the held PRESENT.
+void check_looping_menu(const std::vector<uint8_t> &looped)
+{
+	for (const bool resend : {false, true}) {
+		Session s(looped, 2, 160, 120);
+		s.config_layer(sp::flag_hold_last);
+		s.clut(clut_words());
+		Spu menu = solid(10, 10, 140, 100, 0);
+		menu.contrast = 0x0000;                  // the background clear: only buttons show
+		s.unit(build_spu(menu));
+		const uint32_t colcon = 0x00020000 | 0x000f;
+		unsigned pass = 0, index = 0, jumps = 0, pictures = 0;
+		while (s.decode()) {
+			if (s.decode_flags & sp::result_pts_jump) {
+				jumps++;
+				pass++;
+				index = 0;
+				if (resend)
+					s.highlight(30, 59, 20, 39, colcon);
+			}
+			if (pass == 0 && index == 5)
+				s.highlight(30, 59, 20, 39, colcon);   // the viewer moves to a button
+			const auto *reply = s.present();
+			assert(get32(reply + 44) & sp::result_shown);   // the menu's unit, every pass
+			const bool lit = (s.status7().flags & sp::status_highlight) != 0;
+			const bool expect = pass == 0 ? index >= 5 : resend || index >= 5;
+			assert(lit == expect);
+			index++;
+			pictures++;
+		}
+		assert(jumps == 1 && pictures >= 40);
+		assert(s.status7().v[0] == ((uint64_t(1) << 32) | 1));   // one unit, never sent again
+	}
+}
 } // namespace
 
 int main(int argc, char **argv)
 {
-	assert(argc == 4);
+	assert(argc == 5);
 	const auto mpeg1 = read_all(argv[1]);
 	check_commands(mpeg1);
 	check_untimed(mpeg1);
@@ -857,6 +896,7 @@ int main(int argc, char **argv)
 	check_pts_jump(read_all(argv[3]));
 	check_refresh(mpeg2);
 	check_shared(mpeg2);
+	check_looping_menu(read_all(argv[4]));
 #else
 	(void)argv;
 	std::puts("FFmpeg is not available: the MPEG-2 subpicture checks are skipped");
