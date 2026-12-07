@@ -371,8 +371,9 @@ video service, so it has no shared-buffer output either.
 
 ### Subpicture layer
 
-`SUBPICTURE` (`0x0b0f`) and `REFRESH` (`0x0b10`) follow firmware pull request
-360 (`sdk/docs/zz9k-media-subpicture.md`): DVD subtitles and menu buttons
+`SUBPICTURE` (`0x0b0f`) and `REFRESH` (`0x0b10`) follow firmware pull requests
+360 and 366, as released in firmware 3.0.0-rc1
+(`sdk/docs/zz9k-media-subpicture.md`): DVD subtitles and menu buttons
 drawn by the card over a media session's pictures. The video service lists 17
 opcodes, which is how a client finds them. The card's subpicture engine,
 `sdk_media_subpicture.c`, is built unchanged from `external/zz9000_subpicture`
@@ -386,11 +387,15 @@ counters, with vectors for the card-pool blocks. A unit or held picture over
 full card pool.
 
 The payload is exactly 48 bytes: session, command and ten words. CONFIG
-(source `HOST`, `FORCED_ONLY`, `HOLD_LAST`, a raster or 0 for the coded size),
+(source `HOST`, `FORCED_ONLY`, `HOLD_LAST`, `FILTER`, a raster or 0 for the
+coded size),
 CLUT (64 bytes in a shared buffer, four-byte aligned), HIGHLIGHT, UNIT
 (`DVD_SPU` or `INDEX8`, in fragments of up to 64 KiB) and CLEAR answer with
 the session's main result; `BUSY` carries `BACKPRESSURE` and changes nothing.
-The `STREAM` source and `FILTER` are `UNSUPPORTED`, as on the card. Every
+`FILTER` scales the layer from its raster to the picture by area averaging
+instead of nearest pixel, with the engine's integer arithmetic, so the bytes
+match the card's; a CONFIG without it turns it off. The `STREAM` source is
+`UNSUPPORTED`, as on the card. Every
 command but CONFIG is `BAD_REQUEST` before CONFIG, and CONFIG with source 0
 drops the layer.
 
@@ -419,7 +424,7 @@ Status page 7 is all zero until CONFIG; then it reports `CONFIGURED`,
 `SHOWING` and `HIGHLIGHT` for what the last picture drew, `HELD_COPY`,
 `NOMEM` and `PTS_UNKNOWN`, units received and shown, the raw start of the unit
 on show, the layer's microseconds with units dropped, and the support mask
-(`HOST`, `DVD_SPU`, `INDEX8`, `FORCED_ONLY`, `HOLD_LAST`). The card's
+(`HOST`, `DVD_SPU`, `INDEX8`, `FORCED_ONLY`, `HOLD_LAST`, `FILTER`). The card's
 core-1 picture snapshot, pinned blocks and recompose on a window move are not
 needed: the emulator draws before PRESENT answers, and its overlay is scaled
 at scan-out.

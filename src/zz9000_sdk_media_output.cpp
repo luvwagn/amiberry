@@ -621,9 +621,7 @@ uint16_t Converter::convert(const Job &job, const Frame &frame, uint8_t *dst,
 		if (layer->blend) {
 			if (layer->blend->target_w != dw || layer->blend->target_h != dh)
 				return bad_request;
-			layer->drawn = sdk_subpic_blend_rows(layer->blend, &blend_first,
-				&blend_end) != 0;
-			if (!layer->drawn)
+			if (!sdk_subpic_blend_rows(layer->blend, &blend_first, &blend_end))
 				blend_first = blend_end = 0;
 		}
 	}
@@ -657,8 +655,9 @@ uint16_t Converter::convert(const Job &job, const Frame &frame, uint8_t *dst,
 				std::memcpy(s.row.hy, yl, dw);
 				yl = s.row.hy;
 			}
-			sdk_subpic_blend_ycc_row(layer->blend, y, s.row.hy, s.row.hcb,
-				s.row.hcr);
+			if (sdk_subpic_blend_ycc_row(layer->blend, y, s.row.hy, s.row.hcb,
+					s.row.hcr))
+				layer->drawn = true;  // (a pixel written, not just a row covered)
 			layer->blend_us += monotonic_us() - start;
 		}
 		if (planar) {

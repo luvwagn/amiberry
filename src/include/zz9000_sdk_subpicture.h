@@ -68,8 +68,9 @@ constexpr uint32_t support_dvd_spu = 1u << 8;
 constexpr uint32_t support_index8 = 1u << 9;
 constexpr uint32_t support_forced_only = 1u << 16;
 constexpr uint32_t support_hold_last = 1u << 17;
+constexpr uint32_t support_filter = 1u << 18;
 constexpr uint32_t supported = support_source_host | support_dvd_spu |
-	support_index8 | support_forced_only | support_hold_last;
+	support_index8 | support_forced_only | support_hold_last | support_filter;
 
 // What was drawn on a picture (the card's SDK_MEDIA_LAYER_SHOWN_*).
 constexpr uint32_t shown_unit = 1u << 0;
@@ -96,6 +97,7 @@ struct Compose {
 	bool held_source = false; // the picture is the held block (REFRESH)
 	bool shown = false;       // the reply's SUBPICTURE_SHOWN
 	bool refresh = false;
+	bool filter = false;      // area-averaged scaling (CONFIG's FILTER)
 	SDKSubpicSelection sel{};
 	uint32_t unit_serial = 0;
 	uint32_t state_index = 0;
@@ -187,6 +189,7 @@ private:
 	bool configured_ = false;
 	bool forced_only_ = false;
 	bool hold_last_ = false;
+	bool filter_ = false;
 	bool map_nomem_ = false, held_nomem_ = false;
 	bool clock_known_ = false;
 	uint64_t clock_pts_ = 0;

@@ -69,7 +69,7 @@ void release(std::vector<uint8_t> &v)
 
 void Layer::reset()
 {
-	configured_ = forced_only_ = hold_last_ = false;
+	configured_ = forced_only_ = hold_last_ = filter_ = false;
 	map_nomem_ = held_nomem_ = false;
 	clock_known_ = false;
 	clock_pts_ = 0;
@@ -289,7 +289,7 @@ uint16_t Layer::config(const uint32_t arg[10], uint32_t coded_w, uint32_t coded_
 	    (flags & ~(flag_forced_only | flag_hold_last | flag_filter)) ||
 	    (raster_w == 0) != (raster_h == 0))
 		return bad_request;
-	if (source == source_stream || (flags & flag_filter))
+	if (source == source_stream)
 		return unsupported;
 	if (source == source_off) {
 		// The content and the memory of the layer go.
@@ -313,6 +313,7 @@ uint16_t Layer::config(const uint32_t arg[10], uint32_t coded_w, uint32_t coded_
 	configured_ = true;
 	forced_only_ = (flags & flag_forced_only) != 0;
 	hold_last_ = (flags & flag_hold_last) != 0;
+	filter_ = (flags & flag_filter) != 0;
 	if (!hold_last_ && !held_.empty())
 		held_release();
 	raster_w_ = static_cast<uint16_t>(raster_w);
@@ -448,6 +449,7 @@ Compose Layer::resolve(bool refresh, bool known, uint64_t pts, uint32_t w,
 	Compose c;
 	c.valid = true;
 	c.refresh = refresh;
+	c.filter = filter_;
 	select(known, pts, c.sel);
 	std::memcpy(c.clut, c.sel.clut, sizeof(c.clut));
 	if (map_.empty())
@@ -591,6 +593,7 @@ bool Layer::blend_init(const Compose &c, SDKSubpicBlend &blend,
 		return false;
 	sdk_subpic_blend_init(&blend, s, &c.state, c.clut,
 		c.highlight ? &c.hl : nullptr, raster_w_, raster_h_, target_w, target_h);
+	blend.filter = c.filter ? 1 : 0;
 	return true;
 }
 

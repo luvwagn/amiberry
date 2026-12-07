@@ -1224,12 +1224,16 @@ uint32_t Engine::media_overlay_layer(const subpicture::Compose &compose,
 {
 	SDKSubpicBlend blend;
 	uint32_t first = 0, end = 0;
+	int wrote = 0;
 	if (!media_->layer.blend_init(compose, blend, target_w, target_h) ||
 	    !sdk_subpic_blend_rows(&blend, &first, &end))
 		return 0;
 	for (uint32_t ty = first; ty < end; ++ty)
-		sdk_subpic_blend_yuy2_row(&blend, ty,
+		wrote |= sdk_subpic_blend_yuy2_row(&blend, ty,
 			memory_at(overlay_.offset + static_cast<size_t>(ty) * overlay_.pitch));
+	// (with FILTER a covered row can have no pixel of nonzero weight)
+	if (!wrote)
+		return 0;
 	return subpicture::shown_unit |
 		(compose.highlight ? subpicture::shown_highlight : 0);
 }

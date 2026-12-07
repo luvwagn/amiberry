@@ -461,9 +461,10 @@ void check_commands(const std::vector<uint8_t> &mpeg1)
 	// The payload is exactly 48 bytes and names the session.
 	s.sub(sp::cmd_config, {sp::source_host}, st_bad_request, 44);
 	s.sub(sp::cmd_config, {sp::source_host}, st_bad_handle, 48, s.session + 1);
-	// CONFIG: the stream source and FILTER are known but not implemented.
-	s.config_layer(sp::flag_filter, 0, st_unsupported);
+	// CONFIG: the stream source is known but not implemented. FILTER is
+	// taken (firmware 3.0.0-rc1, PR 366).
 	s.sub(sp::cmd_config, {sp::source_stream}, st_unsupported);
+	s.config_layer(sp::flag_filter);
 	s.sub(sp::cmd_config, {3}, st_bad_request);
 	s.config_layer(8, 0, st_bad_request);
 	s.config_layer(0, 160u << 16, st_bad_request);    // width without height
@@ -474,7 +475,7 @@ void check_commands(const std::vector<uint8_t> &mpeg1)
 	// pl_mpeg has no picture timestamps: the raw clock stays unknown.
 	assert(st.flags == (sp::status_configured | sp::status_pts_unknown));
 	assert(st.v[0] == 0 && st.v[1] == sp::pts_all_ones && st.v[2] == 0);
-	assert(st.v[3] == 0x30302);
+	assert(st.v[3] == 0x70302);   // FILTER's bit 18 too (3.0.0-rc1)
 	s.sub(6, {}, st_bad_request);                     // unknown command
 	s.sub(sp::cmd_clear, {1}, st_bad_request);         // CLEAR takes no words
 	// CLUT: four-byte aligned, inside a buffer the client owns.
@@ -782,7 +783,8 @@ void check_shared(const std::vector<uint8_t> &mpeg2)
 	SDKSubpicBlend blend;
 	sdk_subpic_blend_init(&blend, &surface, &unit.states[0], clut, nullptr, 160, 120,
 		config.width, config.height);
-	const auto expected = [&](const std::vector<uint8_t> &yuy2, bool layer) {
+	const auto expected = [&](const std::vector<uint8_t> &yuy2, bool layer,
+	                          bool filter = false) {
 		std::vector<uint8_t> planes(160 * 120 + 2 * 80 * 60);
 		for (uint32_t y = 0; y < 120; ++y) {
 			for (uint32_t x = 0; x < 160; ++x)
@@ -804,6 +806,7 @@ void check_shared(const std::vector<uint8_t> &mpeg2)
 		job.pitch = config.pitch; job.flags = config.flags; job.depth = layout.depth;
 		mo::Converter converter;
 		mo::Layer out_layer;
+		blend.filter = filter ? 1 : 0;
 		out_layer.blend = &blend;
 		std::vector<uint8_t> out(layout.picture_bytes);
 		assert(converter.convert(job, frame, out.data(), nullptr,
@@ -842,6 +845,24 @@ void check_shared(const std::vector<uint8_t> &mpeg2)
 	assert(s.decode());
 	s.present();
 	assert(s.slot(0) == expected(reference[1], true));
+
+	// FILTER (firmware 3.0.0-rc1): the 160x120 raster shown at 120x90 is
+	// averaged, not sampled. The unit's edges fall inside output pixels, so
+	// the picture differs from the nearest one, and it is the card's
+	// arithmetic byte for byte. REFRESH after the CONFIG redraws the held
+	// picture with the new setting.
+	s.config_layer(sp::flag_hold_last | sp::flag_filter);
+	reply = s.refresh();
+	const uint32_t refresh_slot = (get32(reply + 44) & (1u << 15)) ? 1 : 0;
+	assert(get32(reply + 44) & sp::result_shown);
+	const auto filtered = expected(reference[1], true, true);
+	assert(s.slot(refresh_slot) == filtered);
+	assert(filtered != expected(reference[1], true));
+	assert(s.status7().v[3] & sp::support_filter);
+	// A CONFIG without FILTER turns it off again.
+	s.config_layer(sp::flag_hold_last);
+	reply = s.refresh();
+	assert(s.slot((get32(reply + 44) & (1u << 15)) ? 1 : 0) == expected(reference[1], true));
 }
 
 // A motion menu looping back (the firmware guide's "Looping menus"): the
