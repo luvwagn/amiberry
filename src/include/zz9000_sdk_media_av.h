@@ -20,6 +20,9 @@ struct MediaAvFrame {
 	uint32_t frame_rate_num = 0;
 	uint32_t frame_rate_den = 1;
 	uint64_t pts = UINT64_MAX;
+	// Fields the picture is displayed for: 2, or 3 with repeat_first_field
+	// (4 or 6 for a progressive sequence's frame doubling or tripling).
+	uint32_t display_fields = 2;
 	bool interlaced = false;
 	bool keyframe = false;
 	std::vector<uint8_t> yuy2;

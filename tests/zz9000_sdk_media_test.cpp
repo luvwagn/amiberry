@@ -277,14 +277,15 @@ void run_ffmpeg_media(const char *path, uint32_t video_codec, uint32_t container
 		assert(std::all_of(guard, guard + 16, [](uint8_t value) { return value == 0xa5; }));
 		if (audio_codec)
 			assert(acknowledged > 0);
-		for (uint32_t page = 0; page <= 7; ++page) {
+		for (uint32_t page = 0; page <= 8; ++page) {
 			std::fill(std::begin(request), std::end(request), 0);
 			put32(request, session); put32(request + 4, page);
-			reply = mailbox.call(0x0b0a, request, 16, page <= 6 ? 0 : 4);
-			if (page > 6)
+			reply = mailbox.call(0x0b0a, request, 16, page <= 7 ? 0 : 4);
+			if (page > 7)
 				continue; // Past the last page the card answers BAD_REQUEST.
-			if (page == 6) {
-				// An overlay session has no shared-buffer output: all zero.
+			if (page == 6 || page == 7) {
+				// An overlay session has no shared-buffer output, and a
+				// session without a subpicture CONFIG no layer: all zero.
 				assert(get32(reply + 12) == 0 && get64(reply + 16) == 0 &&
 				       get64(reply + 24) == 0 && get64(reply + 32) == 0 &&
 				       get64(reply + 40) == 0);
@@ -923,7 +924,7 @@ void check_shared_protocol(const char *path, uint32_t width, uint32_t height)
 	mailbox.call(0x0101, request, 4, 0);
 	// Close releases the slot buffer.
 	command(0x0b09, session, 0, 4);               // nothing held: DISCARD is BAD_REQUEST
-	command(0x0b0a, session, 7, 4);               // past the last page
+	command(0x0b0a, session, 8, 4);               // past the last page
 	command(0x0b0d, session, 0, 0);
 	std::fill(std::begin(request), std::end(request), 0);
 	put32(request, slots);
@@ -1001,12 +1002,12 @@ void check_ts_backpressure(const char *path)
 
 // 0x0b00..0x0b03 were the experimental video-session ops; they are retired
 // and answer UNSUPPORTED whatever they carry, as does an opcode past
-// OUTPUT_CONFIG.
+// REFRESH.
 void check_retired_video_ops()
 {
 	Mailbox mailbox;
 	uint8_t request[48] = {};
-	for (uint16_t opcode : {0x0b00, 0x0b01, 0x0b02, 0x0b03, 0x0b0f}) {
+	for (uint16_t opcode : {0x0b00, 0x0b01, 0x0b02, 0x0b03, 0x0b11}) {
 		mailbox.call(opcode, request, 0, 3);
 		mailbox.call(opcode, request, 16, 3);
 		mailbox.call(opcode, request, 44, 3);
@@ -1083,7 +1084,7 @@ int main(int argc, char **argv)
 	uint8_t request[48] = {};
 	put32(request, 0x0b00);
 	const auto *reply = mailbox.call(0x0004, request, 4);
-	assert(get32(reply + 20) == 15 && // 0x0b00..0x0b0e, with OUTPUT_CONFIG
+	assert(get32(reply + 20) == 17 && // 0x0b00..0x0b10, with SUBPICTURE and REFRESH
 	       (get32(reply + 12) & ((1u << 16) | (1u << 17) | (1u << 22))) ==
 	       ((1u << 16) | (1u << 17) | (1u << 22)));
 #ifndef HAVE_MPG123
@@ -1299,12 +1300,18 @@ int main(int argc, char **argv)
 	assert(profile_calls(get64(reply + 32)) >= 1); // present
 	assert(profile_calls(get64(reply + 40)) >= 1); // audio decode
 	// Page 6 is the shared-buffer output, all zero for an overlay session;
-	// pages past it answer BAD_REQUEST, as on the card.
+	// page 7 the subpicture layer, all zero before a CONFIG; pages past it
+	// answer BAD_REQUEST, as on the card.
 	std::fill(std::begin(request), std::end(request), 0);
 	put32(request, session); put32(request + 4, 6);
 	reply = mailbox.call(0x0b0a, request, 16);
 	assert(get32(reply + 12) == 0 && get64(reply + 16) == 0 && get64(reply + 40) == 0);
 	put32(request + 4, 7);
+	reply = mailbox.call(0x0b0a, request, 16);
+	assert(get32(reply + 12) == 0 && get64(reply + 16) == 0 &&
+	       get64(reply + 24) == 0 && get64(reply + 32) == 0 &&
+	       get64(reply + 40) == 0);
+	put32(request + 4, 8);
 	mailbox.call(0x0b0a, request, 16, 4);
 	std::fill(std::begin(request), std::end(request), 0);
 	put32(request, session);

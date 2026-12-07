@@ -484,6 +484,8 @@ void MediaAv::worker_loop()
 				frame.frame_rate_den = static_cast<uint32_t>(rate.den);
 			}
 			frame.pts = stream_pts(state_->frame, stream);
+			frame.display_fields = 2 + static_cast<uint32_t>(
+				std::max(0, state_->frame->repeat_pict));
 #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(58, 7, 100)
 			frame.interlaced = (state_->frame->flags & AV_FRAME_FLAG_INTERLACED) != 0;
 			frame.keyframe = (state_->frame->flags & AV_FRAME_FLAG_KEY) != 0;
